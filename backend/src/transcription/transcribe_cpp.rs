@@ -11,6 +11,11 @@ use super::{BackendSelection, TranscriptionComputeBackend, WHISPER_SAMPLE_RATE};
 const CANARY_MAX_CHUNK_MS: usize = 38_000;
 const QWEN_MAX_CHUNK_CAP_MS: usize = 30_000;
 const QWEN_LIMIT_SAFETY_MS: usize = 500;
+// nemotron-3.5-asr-streaming-0.6b advertises transcribe_capabilities.max_audio_ms
+// == 0 (no model-imposed limit; cache-aware streaming recomputes positional
+// encoding per call). Cap chunking anyway so a pathologically long recording
+// cannot grow memory/latency unbounded for a dictation workload.
+const NEMOTRON_MAX_CHUNK_MS: usize = 20 * 60_000;
 const CHUNK_OVERLAP_MS: usize = 2_000;
 const MAX_STITCH_OVERLAP_WORDS: usize = 24;
 const MAX_INPUT_TOO_LONG_SPLITS: usize = 4;
@@ -19,6 +24,7 @@ const MAX_INPUT_TOO_LONG_SPLITS: usize = 4;
 pub(super) enum Family {
     CanaryQwen,
     Qwen3Asr,
+    Nemotron35AsrStreaming,
 }
 
 impl Family {
@@ -26,6 +32,7 @@ impl Family {
         match self {
             Self::CanaryQwen => "canary_qwen",
             Self::Qwen3Asr => "qwen3_asr",
+            Self::Nemotron35AsrStreaming => "parakeet",
         }
     }
 
@@ -33,6 +40,7 @@ impl Family {
         match self {
             Self::CanaryQwen => "Canary-Qwen",
             Self::Qwen3Asr => "Qwen3-ASR",
+            Self::Nemotron35AsrStreaming => "Nemotron 3.5 ASR Streaming",
         }
     }
 
@@ -40,11 +48,12 @@ impl Family {
         match self {
             Self::CanaryQwen => "handy-computer/canary-qwen-2.5b-gguf",
             Self::Qwen3Asr => "handy-computer/Qwen3-ASR-1.7B-gguf",
+            Self::Nemotron35AsrStreaming => "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
         }
     }
 
     fn supports_language_hint(self) -> bool {
-        matches!(self, Self::Qwen3Asr)
+        matches!(self, Self::Qwen3Asr | Self::Nemotron35AsrStreaming)
     }
 
     fn maximum_chunk_ms(self, capabilities: &Capabilities) -> usize {
@@ -58,6 +67,17 @@ impl Family {
                     advertised
                         .saturating_sub(QWEN_LIMIT_SAFETY_MS)
                         .min(QWEN_MAX_CHUNK_CAP_MS)
+                        .max(CHUNK_OVERLAP_MS + 1)
+                }
+            }
+            Self::Nemotron35AsrStreaming => {
+                let advertised = usize::try_from(capabilities.max_audio_ms).unwrap_or(0);
+                if advertised == 0 {
+                    NEMOTRON_MAX_CHUNK_MS
+                } else {
+                    advertised
+                        .saturating_sub(QWEN_LIMIT_SAFETY_MS)
+                        .min(NEMOTRON_MAX_CHUNK_MS)
                         .max(CHUNK_OVERLAP_MS + 1)
                 }
             }

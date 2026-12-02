@@ -1,6 +1,6 @@
 # Origin Speak
 
-Local, open-source voice-to-text for Windows and macOS. Whisper, Canary-Qwen 2.5B, and Qwen3-ASR 1.7B run on your machine; no API key or cloud transcription service is required.
+Local, open-source voice-to-text for Windows and macOS. Whisper, Canary-Qwen 2.5B, Qwen3-ASR 1.7B, and Nemotron 3.5 ASR Streaming 0.6B run on your machine; no API key or cloud transcription service is required.
 
 ## Install
 
@@ -118,7 +118,7 @@ Origin Speak never silently changes the default during removal. Attempting to re
 
 Run `origin model --help` for the complete workflow. The older `download`, `select`/`switch`, and `delete`/`uninstall` spellings remain accepted as compatibility aliases.
 
-Canary-Qwen 2.5B is English-only. Qwen3-ASR 1.7B and the multilingual Whisper variants support the configured source language or automatic detection. The default remains `base.en`.
+Canary-Qwen 2.5B is English-only. Qwen3-ASR 1.7B, Nemotron 3.5 ASR Streaming 0.6B, and the multilingual Whisper variants support the configured source language or automatic detection. The default remains `base.en`.
 
 ## Check whether transcription is actually using GPU or CPU
 

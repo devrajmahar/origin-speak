@@ -241,6 +241,23 @@ const MODELS: &[ModelSpec] = &[
         backend: ModelBackend::TranscribeCpp(transcribe_cpp::Family::Qwen3Asr),
         expected_bytes: Some(2_185_030_624),
     },
+    ModelSpec {
+        // NVIDIA's cache-aware streaming Parakeet variant, ported natively by
+        // transcribe.cpp (general.architecture = "parakeet", stt.variant =
+        // "nemotron-3.5-asr-streaming-0.6b"). Pinned to the catalog repo's
+        // immutable commit revision; the NVIDIA source checkpoint is
+        // nvidia/nemotron-3.5-asr-streaming-0.6b.
+        id: "nemotron-3.5-asr-streaming-0.6b",
+        label: "Nemotron 3.5 ASR Streaming 0.6B (Q8)",
+        filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
+        revision: "53ce288f69326b415aeef030cfcb02a08a8096dd",
+        sha256: "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
+        tier: "nemotron-3.5-asr-streaming-0.6b",
+        english_only: false,
+        recommended: false,
+        backend: ModelBackend::TranscribeCpp(transcribe_cpp::Family::Nemotron35AsrStreaming),
+        expected_bytes: Some(751_094_240),
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
