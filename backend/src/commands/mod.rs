@@ -63,12 +63,48 @@ fn normalized_language_preferences(preferences: &LanguagePreferences) -> Languag
     }
 }
 
-fn is_low_signal_capture(rms: f32, peak: f32, active_ratio: f32) -> bool {
-    let weak_metrics = [rms < 0.0045, peak < 0.045, active_ratio < 0.018]
-        .into_iter()
-        .filter(|weak| *weak)
-        .count();
-    weak_metrics >= 2
+fn is_low_signal_audio(samples: &[f32], sample_rate: u32) -> bool {
+    if samples.is_empty() || sample_rate == 0 {
+        return true;
+    }
+    let mean = samples.iter().sum::<f32>() / samples.len() as f32;
+    let frame_len = (sample_rate as usize * 20 / 1000).max(1);
+    let mut frame_rms = samples
+        .chunks(frame_len)
+        .map(|frame| {
+            let energy = frame
+                .iter()
+                .map(|sample| {
+                    let centered = *sample - mean;
+                    centered * centered
+                })
+                .sum::<f32>();
+            (energy / frame.len() as f32).sqrt()
+        })
+        .collect::<Vec<_>>();
+    if frame_rms.is_empty() {
+        return true;
+    }
+    let active_frames = frame_rms.iter().filter(|rms| **rms >= 0.004).count();
+    let peak_frame_rms = frame_rms.iter().copied().fold(0.0_f32, f32::max);
+    let target = ((frame_rms.len() - 1) as f32 * 0.95).round() as usize;
+    let (_, p95_frame_rms, _) = frame_rms.select_nth_unstable_by(target, |a, b| a.total_cmp(b));
+
+    active_frames < 3 || (peak_frame_rms < 0.005 && *p95_frame_rms < 0.0035)
+}
+
+fn is_repetitive_noise(text: &str) -> bool {
+    let words = text
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    words.len() >= 10 && words.iter().collect::<HashSet<_>>().len() <= 2
 }
 
 fn should_suppress_stock_hallucination(text: &str, rms: f32, peak: f32, active_ratio: f32) -> bool {
@@ -205,7 +241,7 @@ pub async fn process_captured_audio(
         return Err("Recording too short.".to_string());
     }
 
-    if is_low_signal_capture(rms, peak, active_ratio) {
+    if is_low_signal_audio(&samples, sample_rate) {
         *state.is_processing.lock().await = false;
         return Ok(silent_result(duration_ms, &state));
     }
@@ -242,16 +278,9 @@ pub async fn process_captured_audio(
     let transcription_ms = transcription_started.elapsed().as_millis();
 
     let text_lower = text.to_lowercase();
-    let repetitive_noise = {
-        let words = text_lower
-            .split_whitespace()
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>();
-        words.len() >= 8 && words.iter().copied().collect::<HashSet<_>>().len() <= 2
-    };
     if text.is_empty()
         || should_suppress_stock_hallucination(&text_lower, rms, peak, active_ratio)
-        || repetitive_noise
+        || is_repetitive_noise(&text)
     {
         *state.is_processing.lock().await = false;
         return Ok(silent_result(duration_ms, &state));
@@ -714,7 +743,7 @@ async fn deliver_text(state: &State<'_, AppState>, text: String) -> Result<(), S
             last_error = Some(error);
             break;
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
         update_delivery_state(state, |delivery| {
             delivery.update(DeliveryUpdate {
                 phase: DeliveryPhase::Verifying,
@@ -853,8 +882,33 @@ mod tests {
     }
 
     #[test]
-    fn silence_gate_tolerates_single_noise_spike() {
-        assert!(is_low_signal_capture(0.003, 0.12, 0.006));
-        assert!(!is_low_signal_capture(0.007, 0.11, 0.05));
+    fn silence_gate_tolerates_single_noise_spike_and_preserves_quiet_paused_speech() {
+        let rate = 16_000;
+        // 2 seconds of silence with a single 20 ms noise spike -> rejected.
+        let mut spike_only = vec![0.0_f32; rate as usize * 2];
+        for (i, sample) in spike_only[1600..1920].iter_mut().enumerate() {
+            *sample = 0.12 * (i as f32 * 0.2).sin();
+        }
+        assert!(is_low_signal_audio(&spike_only, rate));
+
+        // 10 seconds with 7 seconds of pauses and 3 seconds of quiet speech (~0.025 peak) -> accepted.
+        let mut quiet_paused = vec![0.0_f32; rate as usize * 10];
+        for (i, sample) in quiet_paused[rate as usize..rate as usize * 4]
+            .iter_mut()
+            .enumerate()
+        {
+            *sample = 0.025 * (i as f32 * 0.12).sin();
+        }
+        assert!(!is_low_signal_audio(&quiet_paused, rate));
+    }
+
+    #[test]
+    fn repetitive_noise_ignores_punctuation_and_allows_normal_text() {
+        assert!(is_repetitive_noise(
+            "you, you. you! you, you. you! you, you. you! you."
+        ));
+        assert!(!is_repetitive_noise(
+            "This is a normal dictated sentence with several distinct words."
+        ));
     }
 }

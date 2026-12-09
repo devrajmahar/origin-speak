@@ -17,6 +17,8 @@ const QWEN_LIMIT_SAFETY_MS: usize = 500;
 // cannot grow memory/latency unbounded for a dictation workload.
 const NEMOTRON_MAX_CHUNK_MS: usize = 20 * 60_000;
 const CHUNK_OVERLAP_MS: usize = 2_000;
+const CHUNK_SPLIT_LOOKBACK_MS: usize = 3_000;
+const CHUNK_SPLIT_FRAME_MS: usize = 20;
 const MAX_STITCH_OVERLAP_WORDS: usize = 24;
 const MAX_INPUT_TOO_LONG_SPLITS: usize = 4;
 
@@ -157,8 +159,8 @@ impl Runtime {
             ..RunOptions::default()
         };
         let max_chunk_ms = self.family.maximum_chunk_ms(&self.capabilities);
-        let ranges = chunk_ranges(
-            audio.len(),
+        let ranges = chunk_ranges_for_audio(
+            audio,
             WHISPER_SAMPLE_RATE as usize,
             max_chunk_ms,
             CHUNK_OVERLAP_MS,
@@ -332,6 +334,7 @@ fn device_label(backend: &str, description: &str, name: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn chunk_ranges(
     sample_count: usize,
     sample_rate: usize,
@@ -360,44 +363,161 @@ fn chunk_ranges(
     ranges
 }
 
+fn chunk_ranges_for_audio(
+    audio: &[f32],
+    sample_rate: usize,
+    max_chunk_ms: usize,
+    overlap_ms: usize,
+) -> Vec<Range<usize>> {
+    let sample_count = audio.len();
+    if sample_count == 0 || sample_rate == 0 || max_chunk_ms == 0 {
+        return Vec::new();
+    }
+    let max_samples = sample_rate.saturating_mul(max_chunk_ms) / 1000;
+    if max_samples == 0 {
+        return Vec::new();
+    }
+    if sample_count <= max_samples {
+        return vec![0..sample_count];
+    }
+
+    let overlap = (sample_rate.saturating_mul(overlap_ms) / 1000).min(max_samples - 1);
+    let lookback = sample_rate.saturating_mul(CHUNK_SPLIT_LOOKBACK_MS) / 1000;
+    let frame_len = (sample_rate.saturating_mul(CHUNK_SPLIT_FRAME_MS) / 1000).max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+
+    loop {
+        let nominal_end = start.saturating_add(max_samples).min(sample_count);
+        if nominal_end == sample_count {
+            ranges.push(start..nominal_end);
+            break;
+        }
+
+        // Prefer splitting on the quietest 20 ms frame inside the final 3 s of
+        // the chunk window so we avoid cutting straight through a spoken word.
+        let min_end = start.saturating_add(overlap).saturating_add(1);
+        let search_start = nominal_end.saturating_sub(lookback).max(min_end);
+        let end = find_quietest_split(audio, search_start, nominal_end, frame_len)
+            .clamp(min_end, nominal_end);
+        ranges.push(start..end);
+        start = end.saturating_sub(overlap);
+    }
+    ranges
+}
+
+fn find_quietest_split(
+    audio: &[f32],
+    search_start: usize,
+    search_end: usize,
+    frame_len: usize,
+) -> usize {
+    if search_start + frame_len >= search_end {
+        return search_end;
+    }
+    let mut best_pos = search_end;
+    let mut best_energy = f32::INFINITY;
+    let mut offset = search_start;
+    while offset + frame_len <= search_end {
+        let frame = &audio[offset..offset + frame_len];
+        let energy = frame.iter().map(|sample| sample * sample).sum::<f32>() / frame.len() as f32;
+        if energy < best_energy {
+            best_energy = energy;
+            best_pos = offset + frame_len / 2;
+        }
+        offset += frame_len;
+    }
+    best_pos
+}
+
 fn stitch_transcripts(parts: &[String]) -> String {
-    let mut output = String::new();
+    let mut output_words: Vec<String> = Vec::new();
     for part in parts {
         let part = part.trim();
         if part.is_empty() {
             continue;
         }
-        if output.is_empty() {
-            output.push_str(part);
+        let right_words = part.split_whitespace().collect::<Vec<_>>();
+        if right_words.is_empty() {
             continue;
         }
-        let left_words = output.split_whitespace().collect::<Vec<_>>();
-        let right_words = part.split_whitespace().collect::<Vec<_>>();
-        let max_overlap = left_words
+        if output_words.is_empty() {
+            output_words.extend(right_words.into_iter().map(str::to_string));
+            continue;
+        }
+
+        let max_overlap = output_words
             .len()
             .min(right_words.len())
             .min(MAX_STITCH_OVERLAP_WORDS);
-        let overlap = (1..=max_overlap)
-            .rev()
-            .find(|&count| {
-                left_words[left_words.len() - count..]
-                    .iter()
-                    .zip(&right_words[..count])
-                    .all(|(left, right)| normalized_word(left) == normalized_word(right))
-            })
-            .unwrap_or(0);
-        let mut suffix = right_words[overlap..].join(" ");
-        if output.ends_with(['.', '!', '?']) {
-            uppercase_first_letter(&mut suffix);
+        let exact_overlap = (1..=max_overlap).rev().find(|&count| {
+            output_words[output_words.len() - count..]
+                .iter()
+                .zip(&right_words[..count])
+                .all(|(left, right)| normalized_word(left) == normalized_word(right))
+        });
+
+        let (left_trim, right_skip) = if let Some(overlap) = exact_overlap {
+            (0usize, overlap)
+        } else {
+            find_fuzzy_seam_overlap(&output_words, &right_words).unwrap_or((0, 0))
+        };
+
+        if left_trim > 0 && output_words.len() >= left_trim {
+            output_words.truncate(output_words.len() - left_trim);
         }
-        if !suffix.is_empty() {
-            if !output.ends_with(char::is_whitespace) {
-                output.push(' ');
+
+        let mut suffix_words: Vec<String> = right_words[right_skip..]
+            .iter()
+            .map(|word| (*word).to_string())
+            .collect();
+        if let Some(first_suffix) = suffix_words.first_mut() {
+            if output_words
+                .last()
+                .is_some_and(|last| last.ends_with(['.', '!', '?']))
+            {
+                uppercase_first_letter(first_suffix);
             }
-            output.push_str(&suffix);
+        }
+        output_words.extend(suffix_words);
+    }
+    output_words.join(" ").trim().to_string()
+}
+
+fn find_fuzzy_seam_overlap(left_words: &[String], right_words: &[&str]) -> Option<(usize, usize)> {
+    // Tolerate up to 2 garbled leading words on the new chunk and/or 1 garbled
+    // trailing word on the previous chunk when a >=2-word match aligns cleanly.
+    for left_trim in 0..=1usize {
+        if left_words.len() <= left_trim + 1 {
+            continue;
+        }
+        let left_slice = &left_words[..left_words.len() - left_trim];
+        for right_lead in 0..=2usize {
+            if left_trim == 0 && right_lead == 0 {
+                continue;
+            }
+            if right_words.len() <= right_lead + 1 {
+                continue;
+            }
+            let right_slice = &right_words[right_lead..];
+            let max_overlap = left_slice
+                .len()
+                .min(right_slice.len())
+                .min(MAX_STITCH_OVERLAP_WORDS);
+            if max_overlap < 2 {
+                continue;
+            }
+            if let Some(count) = (2..=max_overlap).rev().find(|&count| {
+                left_slice[left_slice.len() - count..]
+                    .iter()
+                    .zip(&right_slice[..count])
+                    .all(|(left, right)| normalized_word(left) == normalized_word(right))
+            }) {
+                return Some((left_trim, right_lead + count));
+            }
         }
     }
-    output.trim().to_string()
+    None
 }
 
 fn uppercase_first_letter(text: &mut String) {
@@ -419,17 +539,40 @@ fn normalized_word(word: &str) -> String {
 }
 
 fn sanitize_output(text: &str) -> String {
-    let mut cleaned = text
-        .replace("<asr_text>", "")
-        .replace("</asr_text>", "")
-        .replace("<|im_end|>", "")
-        .replace("<|im_start|>", "");
-    cleaned = cleaned
-        .lines()
-        .filter(|line| !line.trim().to_ascii_lowercase().starts_with("language "))
-        .collect::<Vec<_>>()
-        .join(" ");
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    let cleaned = text.replace("<|im_end|>", "").replace("<|im_start|>", "");
+    let body = if let Some((_, after_tag)) = cleaned.split_once("<asr_text>") {
+        after_tag
+            .replace("<asr_text>", "")
+            .replace("</asr_text>", "")
+    } else {
+        let non_empty_lines: Vec<&str> = cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let drop_first_header =
+            non_empty_lines.len() >= 2 && is_language_metadata_header(non_empty_lines[0]);
+        let lines = if drop_first_header {
+            &non_empty_lines[1..]
+        } else {
+            &non_empty_lines[..]
+        };
+        lines.join(" ").replace("</asr_text>", "")
+    };
+    body.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_language_metadata_header(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("language")
+        && parts.next().is_none()
+        && second.chars().all(|ch| ch.is_alphabetic() || ch == '-')
 }
 
 #[cfg(test)]
@@ -487,6 +630,48 @@ mod tests {
         assert_eq!(
             sanitize_output("language English\n<asr_text>Hello there.</asr_text><|im_end|>"),
             "Hello there."
+        );
+        assert_eq!(
+            sanitize_output("Language models are improving every year."),
+            "Language models are improving every year."
+        );
+        assert_eq!(
+            sanitize_output("language English\nLanguage models are improving."),
+            "Language models are improving."
+        );
+    }
+
+    #[test]
+    fn pause_aware_chunking_prefers_quiet_gap_near_chunk_limit() {
+        let rate = 16_000;
+        // 40 s of tone, with a 400 ms silence pause centered at 28.5 s.
+        let mut audio = vec![0.2_f32; 40 * rate];
+        let pause_start = 28 * rate + rate * 3 / 10;
+        let pause_end = 28 * rate + rate * 7 / 10;
+        audio[pause_start..pause_end].fill(0.0);
+
+        let ranges = chunk_ranges_for_audio(&audio, rate, 30_000, CHUNK_OVERLAP_MS);
+        assert_eq!(ranges.len(), 2);
+        assert!(
+            ranges[0].end >= pause_start && ranges[0].end <= pause_end,
+            "expected split inside pause {pause_start}..{pause_end}, got {}",
+            ranges[0].end
+        );
+        assert_eq!(
+            ranges[1].start,
+            ranges[0].end - CHUNK_OVERLAP_MS * rate / 1000
+        );
+    }
+
+    #[test]
+    fn stitch_tolerates_garbled_boundary_word() {
+        let parts = vec![
+            "We need to ship this update soon".to_string(),
+            "upp ship this update soon and verify it.".to_string(),
+        ];
+        assert_eq!(
+            stitch_transcripts(&parts),
+            "We need to ship this update soon and verify it."
         );
     }
 

@@ -1,4 +1,5 @@
 mod debug_audio;
+mod dictionary_post;
 pub(crate) mod format;
 pub(crate) mod preprocess;
 mod resampler;
@@ -848,7 +849,7 @@ impl TranscriptionService {
             let load_ms = load_started.elapsed().as_millis();
 
             let inference_started = Instant::now();
-            let text = run_loaded_inference(
+            let raw_text = run_loaded_inference(
                 &mut guard,
                 &audio,
                 &model_for_task,
@@ -857,6 +858,7 @@ impl TranscriptionService {
                 language.as_deref(),
                 &dictionary_hints,
             )?;
+            let text = dictionary_post::apply_dictionary_corrections(&raw_text, &dictionary_hints);
             let inference_ms = inference_started.elapsed().as_millis();
             log::info!(
                 "Local transcription timing: model={}, audio_ms={}, resample_ms={}, model_load_ms={}, inference_ms={}, total_ms={}, text_chars={}",
@@ -1899,6 +1901,37 @@ fn run_whisper_inference(
     language: Option<&str>,
     dictionary_hints: &[(String, Option<String>)],
 ) -> Result<String, WhisperInferenceError> {
+    let prompt = recognition_prompt(dictionary_hints);
+    let initial_prompt = (!prompt.is_empty()).then_some(prompt.as_str());
+    let first_pass = run_whisper_pass(context, audio, model, language, initial_prompt)?;
+
+    if let Some(prompt_text) = initial_prompt {
+        let audio_ms = (audio.len() as u64 * 1000) / WHISPER_SAMPLE_RATE as u64;
+        let should_retry_without_prompt = (first_pass.is_empty() && audio_ms >= 2_500)
+            || looks_like_prompt_echo(&first_pass, prompt_text, audio_ms);
+        if should_retry_without_prompt {
+            log::warn!(
+                "Whisper output looked like a dictionary prompt echo or premature stop (audio_ms={}, chars={}); retrying without initial prompt",
+                audio_ms,
+                first_pass.chars().count()
+            );
+            let retry = run_whisper_pass(context, audio, model, language, None)?;
+            if !retry.is_empty() {
+                return Ok(retry);
+            }
+        }
+    }
+
+    Ok(first_pass)
+}
+
+fn run_whisper_pass(
+    context: &WhisperContext,
+    audio: &[f32],
+    model: &str,
+    language: Option<&str>,
+    initial_prompt: Option<&str>,
+) -> Result<String, WhisperInferenceError> {
     let mut state = context
         .create_state()
         .map_err(|error| WhisperInferenceError::State(error.to_string()))?;
@@ -1910,9 +1943,10 @@ fn run_whisper_inference(
     params.set_n_threads(cpu_thread_count());
     params.set_translate(false);
     params.set_detect_language(false);
-    // Dictation only needs the text: skipping timestamp prediction removes a
-    // meaningful chunk of per-segment decoder work.
-    params.set_no_timestamps(true);
+    // Keep timestamp tokens enabled and single_segment disabled so Whisper can
+    // seek cleanly across pauses and 30-second windows instead of terminating
+    // on an early <|endoftext|> or blindly skipping a full 30-second window.
+    params.set_no_timestamps(false);
     params.set_token_timestamps(false);
     params.set_temperature(0.0);
     params.set_split_on_word(false);
@@ -1923,7 +1957,7 @@ fn run_whisper_inference(
     params.set_suppress_blank(true);
     params.set_suppress_nst(true);
     params.set_no_context(true);
-    params.set_single_segment(audio.len() < WHISPER_SAMPLE_RATE as usize * 30);
+    params.set_single_segment(false);
 
     let selected_language = if model_spec(model).is_some_and(|spec| spec.english_only) {
         Some("en")
@@ -1932,47 +1966,132 @@ fn run_whisper_inference(
     };
     params.set_language(selected_language);
 
-    let prompt = recognition_prompt(dictionary_hints);
-    if !prompt.is_empty() {
-        params.set_initial_prompt(&prompt);
+    if let Some(prompt) = initial_prompt.filter(|value| !value.is_empty()) {
+        params.set_initial_prompt(prompt);
     }
 
     state
         .full(params, audio)
         .map_err(|error| WhisperInferenceError::Full(error.to_string()))?;
 
-    let mut text = String::new();
+    let mut segments = Vec::new();
     for segment in state.as_iter() {
-        text.push_str(
-            segment
-                .to_str()
-                .map_err(|error| WhisperInferenceError::Output(error.to_string()))?,
-        );
+        let piece = segment
+            .to_str_lossy()
+            .map_err(|error| WhisperInferenceError::Output(error.to_string()))?;
+        segments.push(piece.into_owned());
     }
-    Ok(text.trim().to_string())
+    Ok(join_whisper_segments(&segments))
+}
+
+fn join_whisper_segments(segments: &[String]) -> String {
+    let mut text = String::new();
+    for segment in segments {
+        if segment.trim().is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            let needs_space = !text.ends_with(char::is_whitespace)
+                && !segment.starts_with(char::is_whitespace)
+                && !segment.starts_with(|ch: char| {
+                    matches!(ch, '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '’' | ')')
+                });
+            if needs_space {
+                text.push(' ');
+            }
+        }
+        text.push_str(segment);
+    }
+    text.trim().to_string()
 }
 
 fn whisper_sampling_strategy() -> SamplingStrategy {
     SamplingStrategy::Greedy { best_of: 1 }
 }
 
+const MAX_WHISPER_PROMPT_TERMS: usize = 15;
+const MAX_WHISPER_PROMPT_CHARS: usize = 180;
+
 fn recognition_prompt(hints: &[(String, Option<String>)]) -> String {
-    let words = hints
-        .iter()
-        .filter_map(|(word, _phonetic)| {
-            let word = word.trim();
-            if word.is_empty() {
-                return None;
-            }
-            Some(word.to_string())
-        })
-        .take(20)
-        .collect::<Vec<_>>();
-    if words.is_empty() {
-        String::new()
-    } else {
-        format!("Vocabulary: {}.", words.join(", "))
+    let mut terms = Vec::new();
+    let mut total_chars = 0usize;
+    for (word, _phonetic) in hints {
+        let word = word.trim();
+        if word.is_empty() {
+            continue;
+        }
+        if terms
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        let added = if terms.is_empty() {
+            word.chars().count()
+        } else {
+            word.chars().count() + 2
+        };
+        if terms.len() >= MAX_WHISPER_PROMPT_TERMS
+            || (!terms.is_empty() && total_chars + added > MAX_WHISPER_PROMPT_CHARS)
+        {
+            break;
+        }
+        terms.push(word.to_string());
+        total_chars += added;
     }
+    terms.join(", ")
+}
+
+fn normalized_alnum_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+fn looks_like_prompt_echo(transcript: &str, prompt: &str, audio_ms: u64) -> bool {
+    let trimmed = transcript.trim();
+    if trimmed.is_empty() || prompt.trim().is_empty() {
+        return false;
+    }
+    if trimmed.to_ascii_lowercase().contains("vocabulary:") {
+        return true;
+    }
+
+    let out_words = normalized_alnum_words(trimmed);
+    let prompt_words = normalized_alnum_words(prompt);
+    if out_words.is_empty() || prompt_words.is_empty() {
+        return false;
+    }
+
+    let prompt_set: std::collections::HashSet<&str> =
+        prompt_words.iter().map(String::as_str).collect();
+    let prompt_hits = out_words
+        .iter()
+        .filter(|word| prompt_set.contains(word.as_str()))
+        .count();
+    if prompt_hits == 0 {
+        return false;
+    }
+
+    // Long speech that collapsed into a tiny snippet dominated by dictionary
+    // prompt terms (e.g., "AxiusFlow. Hey." on a 12-second recording).
+    if audio_ms >= 2_500 && out_words.len() <= 4 && prompt_hits * 2 >= out_words.len() {
+        return true;
+    }
+
+    // Output consists exclusively of words from the prompt list (e.g., Whisper
+    // parroting the comma-separated initial prompt).
+    if prompt_hits == out_words.len() && (audio_ms >= 2_500 || out_words.len() >= 3) {
+        return true;
+    }
+
+    false
 }
 
 fn should_retry_inference_on_cpu(
@@ -2760,15 +2879,49 @@ mod tests {
     }
 
     #[test]
-    fn whisper_recognition_prompt_is_sentence_cased_and_omits_pronunciations() {
+    fn whisper_recognition_prompt_omits_meta_prefix_and_pronunciations() {
         let hints = vec![
             ("AxiusFlow".to_string(), Some("ax-ee-us flow".to_string())),
             ("Rithmic".to_string(), None),
+            ("axiusflow".to_string(), None),
             ("".to_string(), Some("ignored".to_string())),
         ];
+        assert_eq!(recognition_prompt(&hints), "AxiusFlow, Rithmic");
+    }
+
+    #[test]
+    fn prompt_echo_detector_catches_echoes_without_flagging_normal_speech() {
+        let prompt = "AxiusFlow, Rithmic, Origin Speak";
+        assert!(looks_like_prompt_echo("AxiusFlow. Hey.", prompt, 12_000));
+        assert!(looks_like_prompt_echo(
+            "AxiusFlow, Rithmic, Origin Speak",
+            prompt,
+            1_500
+        ));
+        assert!(looks_like_prompt_echo(
+            "Vocabulary: AxiusFlow, Rithmic.",
+            prompt,
+            1_000
+        ));
+        assert!(!looks_like_prompt_echo(
+            "I am testing AxiusFlow with a full sentence about our release plan.",
+            prompt,
+            8_000
+        ));
+        assert!(!looks_like_prompt_echo("AxiusFlow", prompt, 1_200));
+    }
+
+    #[test]
+    fn join_whisper_segments_inserts_boundary_spaces_cleanly() {
+        let segments = vec![
+            "First sentence.".to_string(),
+            "Second sentence".to_string(),
+            ", still going.".to_string(),
+            " Third sentence.".to_string(),
+        ];
         assert_eq!(
-            recognition_prompt(&hints),
-            "Vocabulary: AxiusFlow, Rithmic."
+            join_whisper_segments(&segments),
+            "First sentence. Second sentence, still going. Third sentence."
         );
     }
 
